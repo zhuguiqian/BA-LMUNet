@@ -98,8 +98,12 @@ class BAFF(nn.Module):
         return self.fuse(x * (1.0 + self.alpha * boundary))
 
 
-class BALMUNet(VMUNetBackbone):
-    """Boundary-Aware Lightweight Mamba U-Net."""
+class DecoderBoundaryBALMUNet(VMUNetBackbone):
+    """Decoder-side boundary variant kept for ablation compatibility.
+
+    This is the early implementation where each decoder stage predicts its
+    own boundary logits and uses them for same-scale BAFF modulation.
+    """
 
     def __init__(self, base_channels: int = 24, attention_mode: str = "all", refine: bool = False):
         super().__init__(base_channels=base_channels, blocks=1)
@@ -156,8 +160,88 @@ class BALMUNet(VMUNetBackbone):
         return {"mask": mask, "boundary": b1}
 
 
-def build_model(name: str = "ba_lmunet", **kwargs):
-    if name != "ba_lmunet":
-        raise ValueError(f"Unsupported model: {name}")
-    return BALMUNet(**kwargs)
+class EncoderPriorBALMUNet(VMUNetBackbone):
+    """BA-LMUNet with encoder-reconstructed boundary prior.
 
+    Encoder features F1-F4 are projected to single-channel boundary logits,
+    aligned to the highest resolution, fused into a global boundary prior, and
+    injected into decoder features through BAFF. The returned ``boundary`` logit
+    is supervised by the morphological boundary target during training.
+    """
+
+    def __init__(self, base_channels: int = 24, attention_mode: str = "all", refine: bool = False):
+        super().__init__(base_channels=base_channels, blocks=1)
+        b = base_channels
+        self.attention_mode = attention_mode
+
+        self.enc_boundary1 = nn.Conv2d(b, 1, 1)
+        self.enc_boundary2 = nn.Conv2d(b * 2, 1, 1)
+        self.enc_boundary3 = nn.Conv2d(b * 4, 1, 1)
+        self.enc_boundary4 = nn.Conv2d(b * 8, 1, 1)
+        self.boundary_fuse = nn.Sequential(
+            nn.Conv2d(4, b, 3, padding=1, bias=False),
+            nn.GroupNorm(min(8, b), b),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(b, 1, 1),
+        )
+
+        self.baff4 = BAFF(b * 8)
+        self.baff3 = BAFF(b * 4)
+        self.baff2 = BAFF(b * 2)
+        self.baff1 = BAFF(b)
+
+        self.head = nn.Conv2d(b, 1, 1)
+        self.refiner = nn.Sequential(ConvBlock(2, b), nn.Conv2d(b, 1, 1)) if refine else None
+
+    def _use_baff(self, stage: str) -> bool:
+        return self.attention_mode == "all" or stage in {"d2", "d1"} and self.attention_mode == "late"
+
+    def _boundary_prior(self, f1, f2, f3, f4):
+        size = f1.shape[-2:]
+        b1 = self.enc_boundary1(f1)
+        b2 = F.interpolate(self.enc_boundary2(f2), size=size, mode="bilinear", align_corners=False)
+        b3 = F.interpolate(self.enc_boundary3(f3), size=size, mode="bilinear", align_corners=False)
+        b4 = F.interpolate(self.enc_boundary4(f4), size=size, mode="bilinear", align_corners=False)
+        return self.boundary_fuse(torch.cat([b1, b2, b3, b4], dim=1))
+
+    def forward(self, x):
+        f1 = self.enc1(x)
+        f2 = self.enc2(f1)
+        f3 = self.enc3(f2)
+        f4 = self.enc4(f3)
+        f5 = self.bottleneck(f4)
+
+        boundary_prior = self._boundary_prior(f1, f2, f3, f4)
+
+        d4 = self.up4(f5, f4)
+        if self._use_baff("d4"):
+            d4 = self.baff4(d4, boundary_prior)
+
+        d3 = self.up3(d4, f3)
+        if self._use_baff("d3"):
+            d3 = self.baff3(d3, boundary_prior)
+
+        d2 = self.up2(d3, f2)
+        if self._use_baff("d2"):
+            d2 = self.baff2(d2, boundary_prior)
+
+        d1 = self.up1(d2, f1)
+        if self._use_baff("d1"):
+            d1 = self.baff1(d1, boundary_prior)
+
+        mask = self.head(d1)
+        if self.refiner is not None:
+            boundary = F.interpolate(boundary_prior, size=mask.shape[-2:], mode="bilinear", align_corners=False)
+            mask = mask + self.refiner(torch.cat([mask, boundary], dim=1))
+        return {"mask": mask, "boundary": boundary_prior}
+
+
+BALMUNet = EncoderPriorBALMUNet
+
+
+def build_model(name: str = "ba_lmunet", **kwargs):
+    if name in {"ba_lmunet", "ba_lmunet_encprior"}:
+        return EncoderPriorBALMUNet(**kwargs)
+    if name == "ba_lmunet_decoder":
+        return DecoderBoundaryBALMUNet(**kwargs)
+    raise ValueError(f"Unsupported model: {name}")
